@@ -8,8 +8,9 @@ blocked-on: []
 # S08 — Multi-host adapter registry routes by host
 
 **User story.** A team mirrors the same PR identity (`platform/api#42`)
-on `github.com` and on their internal `ghe.acme.io`. They run
-`devdev up`, then watch both repos and add a monitor task for each.
+on `github.com` and on their GitHub Enterprise Cloud tenant
+`acme.ghe.com`. They run `devdev up`, then watch both repos and add
+a monitor task for each.
 The daemon must keep the two PRs separate at every layer — task
 keys, ledger keys, event identities — so a comment posted to one
 never lands on the other, and a credential intended for one host is
@@ -27,13 +28,13 @@ the **dispatch layer** never collides identities across hosts.
 2. IPC `repo/watch` with `{owner: "platform", repo: "api"}`
    (default host: `github.com`).
 3. IPC `repo/watch` with `{owner: "platform", repo: "api", host:
-   "ghe.acme.io"}`.
+   "acme.ghe.com"}`.
 4. IPC `status`. Capture both task ids.
 5. IPC `repo/watch` again for `{owner: "platform", repo: "api",
-   host: "ghe.acme.io"}` (idempotent re-registration).
+   host: "acme.ghe.com"}` (idempotent re-registration).
 6. IPC `repo/unwatch` for the github.com pair.
 7. IPC `status`.
-8. IPC `repo/unwatch` for the ghe.acme.io pair.
+8. IPC `repo/unwatch` for the acme.ghe.com pair.
 9. `devdev down`.
 
 ## Assertions
@@ -44,7 +45,7 @@ the **dispatch layer** never collides identities across hosts.
 * Step 4 reports two `repo-watch` tasks.
 * Step 5 returns `already_watching: true` and the same `task_id`
   as step 3.
-* After step 6, only the ghe.acme.io watch remains.
+* After step 6, only the acme.ghe.com watch remains.
 * Step 7 reports exactly one `repo-watch` task (the GHE one).
 * `repo/watch` with `host: "gitlab.example.com"` returns a
   `-32602` error ("not a recognised repo host") — unknown hosts
@@ -57,7 +58,7 @@ the **dispatch layer** never collides identities across hosts.
 * A change to `RepoHostId::from_browse_host` that accidentally
   classifies an unrelated forge as github/ghe/ado.
 * A future credential-routing bug that surfaces a github.com token
-  in response to a `host: "ghe.acme.io"` ask.
+  in response to a `host: "acme.ghe.com"` ask.
 
 ## Notes
 

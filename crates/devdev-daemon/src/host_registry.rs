@@ -14,13 +14,15 @@
 //!
 //! ## URL routing
 //!
-//! [`RepoHostRegistry::for_url`] strips the scheme + path and asks
-//! [`RepoHostId::from_browse_host`] to classify the bare host. If
-//! classification succeeds AND the registry has an entry for the
-//! resulting host id, the adapter is returned. Unknown hosts and
-//! unregistered-but-known hosts both yield `None` so callers can
-//! tell "we don't know that host" apart from "we recognise it but
-//! aren't watching it" by also consulting `RepoHostId::from_browse_host`.
+//! [`RepoHostRegistry::for_url`] strips the scheme + path and
+//! resolves the bare host with [`RepoHostRegistry::resolve_host`]:
+//! a registered host id whose `host` matches wins, so an explicitly
+//! registered GHE install on any domain (`code.acme.internal`) is
+//! recognised; only then do the hostname patterns of
+//! [`RepoHostId::from_browse_host`] apply. If resolution succeeds AND
+//! the registry has an entry for the resulting host id, the adapter
+//! is returned. Unknown hosts and unregistered-but-known hosts both
+//! yield `None`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,12 +80,19 @@ impl RepoHostRegistry {
     }
 
     /// Look up an adapter for a browser-shaped URL or bare host
-    /// string. Returns `None` if the host can't be classified or
+    /// string. Returns `None` if the host can't be resolved or
     /// isn't registered.
     pub fn for_url(&self, url_or_host: &str) -> Option<&Arc<dyn RepoHostAdapter>> {
         let host = extract_host(url_or_host)?;
-        let host_id = RepoHostId::from_browse_host(host)?;
+        let host_id = self.resolve_host(host)?;
         self.for_host(&host_id)
+    }
+
+    /// Resolve a bare browse host to a [`RepoHostId`]. Registered
+    /// hosts are consulted first, so explicit registration wins over
+    /// the hostname patterns of [`RepoHostId::from_browse_host`].
+    pub fn resolve_host(&self, host: &str) -> Option<RepoHostId> {
+        RepoHostId::resolve_browse_host(host, self.adapters.keys())
     }
 
     /// Iterate over `(host_id, adapter)` pairs in arbitrary order.
@@ -282,6 +291,27 @@ mod tests {
         let id = RepoHostId::github_com();
         let r = RepoHostRegistry::single(id.clone(), stub(id));
         assert!(r.for_url("https://ghe.example.com/o/r").is_none());
+    }
+
+    #[test]
+    fn registered_custom_ghe_host_is_resolved() {
+        let gh = RepoHostId::github_com();
+        let corp = RepoHostId::ghe("code.acme.internal");
+        let r = RepoHostRegistryBuilder::new()
+            .with(gh.clone(), stub(gh))
+            .with(corp.clone(), stub(corp.clone()))
+            .build();
+
+        assert_eq!(r.resolve_host("code.acme.internal"), Some(corp.clone()));
+        assert_eq!(
+            r.for_url("https://code.acme.internal/o/r/pull/1")
+                .unwrap()
+                .host_id(),
+            &corp
+        );
+        // A look-alike nobody registered is not classified at all.
+        assert_eq!(r.resolve_host("ghe.attacker.com"), None);
+        assert!(r.for_url("https://ghe.attacker.com/o/r/pull/1").is_none());
     }
 
     #[test]

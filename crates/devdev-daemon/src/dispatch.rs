@@ -245,40 +245,36 @@ impl DispatchContext {
             as Arc<dyn devdev_tasks::agent::AgentRunner>;
 
         // Pre-parse so we can route the adapter lookup by host_id
-        // before constructing the task. Mismatch between the
-        // text-extracted host and the registered set is a hard
-        // error — better to fail fast than to silently shadow a
-        // GHE PR with the github.com adapter.
-        let parsed = match devdev_tasks::pr_ref::PrRef::parse(&pr_ref_str) {
+        // before constructing the task. URL hosts resolve against the
+        // registry first, so a registered GHE host on any domain is
+        // recognised; the task is then built from that PrRef as-is.
+        let registered = self.host_registry.iter().map(|(id, _)| id);
+        let parsed = match devdev_tasks::pr_ref::PrRef::parse_with_hosts(&pr_ref_str, registered) {
             Ok(p) => p,
             Err(e) => return IpcResponse::err(req.id, -32602, format!("invalid PR ref: {e}")),
         };
         let adapter = self.adapter_for(&parsed.host_id);
 
-        match MonitorPrTask::new(
+        let task =
+            MonitorPrTask::from_pr_ref(task_id.clone(), parsed, adapter, runner, &self.event_bus);
+        let pr = task.pr_ref().clone();
+        registry.add(Box::new(task));
+        drop(registry);
+        self.monitor_pr_ids.lock().await.insert(
+            (
+                pr.host_id.clone(),
+                pr.owner.clone(),
+                pr.repo.clone(),
+                pr.number,
+            ),
             task_id.clone(),
-            &pr_ref_str,
-            adapter,
-            runner,
-            &self.event_bus,
-        ) {
-            Ok(task) => {
-                let pr = task.pr_ref().clone();
-                registry.add(Box::new(task));
-                drop(registry);
-                self.monitor_pr_ids.lock().await.insert(
-                    (pr.host_id.clone(), pr.owner.clone(), pr.repo.clone(), pr.number),
-                    task_id.clone(),
-                );
-                IpcResponse::ok(
-                    req.id,
-                    json!({
-                        "task_id": task_id,
-                    }),
-                )
-            }
-            Err(e) => IpcResponse::err(req.id, -1, e.to_string()),
-        }
+        );
+        IpcResponse::ok(
+            req.id,
+            json!({
+                "task_id": task_id,
+            }),
+        )
     }
 
     /// "repo/watch" — start a `RepoWatchTask` for `(host, owner, repo)`.
@@ -286,7 +282,8 @@ impl DispatchContext {
     /// Idempotent: subsequent calls for the same triple return the
     /// existing task id without spawning a duplicate watcher.
     /// `params.host` is optional and defaults to `github.com`; when
-    /// supplied it must be classifiable by `RepoHostId::from_browse_host`.
+    /// supplied it must be a registered host or match a well-known
+    /// pattern (see [`RepoHostRegistry::resolve_host`]).
     async fn handle_repo_watch(&self, req: IpcRequest) -> IpcResponse {
         let owner = match req.params["owner"].as_str() {
             Some(s) => s.to_string(),
@@ -297,7 +294,7 @@ impl DispatchContext {
             None => return IpcResponse::err(req.id, -32602, "missing params.repo"),
         };
         let host_id = match req.params.get("host").and_then(|v| v.as_str()) {
-            Some(h) => match RepoHostId::from_browse_host(h) {
+            Some(h) => match self.host_registry.resolve_host(h) {
                 Some(id) => id,
                 None => {
                     return IpcResponse::err(
@@ -360,7 +357,7 @@ impl DispatchContext {
             None => return IpcResponse::err(req.id, -32602, "missing params.repo"),
         };
         let host_id = match req.params.get("host").and_then(|v| v.as_str()) {
-            Some(h) => match RepoHostId::from_browse_host(h) {
+            Some(h) => match self.host_registry.resolve_host(h) {
                 Some(id) => id,
                 None => {
                     return IpcResponse::err(
@@ -600,14 +597,11 @@ fn extract_pr_ref(desc: &str) -> Option<String> {
         return Some(s);
     }
 
-    // Try GitHub URL pattern.
-    if let Some(start) = desc.find("https://github.com/") {
-        let rest = &desc[start..];
-        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-        return Some(rest[..end].to_string());
-    }
-
-    None
+    // Try a PR URL on any host; `PrRef::parse_with_hosts` decides
+    // whether the host is one we serve.
+    desc.split_whitespace()
+        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+        .map(str::to_string)
 }
 
 /// Simple substring search for owner/repo#N pattern.

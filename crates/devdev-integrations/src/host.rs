@@ -5,14 +5,20 @@
 //! daemon's host registry to dispatch agent tool calls and watch-repo
 //! event polling to the correct adapter implementation.
 //!
-//! Classification rules:
-//! * `github.com` and any `*.ghe.com` host → [`RepoHostKind::GitHub`]
-//!   with API base `https://<host>/api/v3` (GHE) or
-//!   `https://api.github.com` (github.com).
-//! * `dev.azure.com` and `*.visualstudio.com` →
-//!   [`RepoHostKind::AzureDevOps`].
-//! * Anything else → unclassified; callers must supply the kind
-//!   explicitly via configuration.
+//! Classification rules, in order:
+//! 1. A host that was explicitly registered (see
+//!    [`RepoHostId::resolve_browse_host`]) resolves to its registered
+//!    id. Explicit configuration always wins over the rules below.
+//! 2. `github.com` → [`RepoHostKind::GitHub`] with API base
+//!    `https://api.github.com`.
+//! 3. `*.ghe.com` (GitHub Enterprise Cloud with data residency) →
+//!    [`RepoHostKind::GitHub`] with API base `https://api.<host>`.
+//! 4. `dev.azure.com` and `*.visualstudio.com` →
+//!    [`RepoHostKind::AzureDevOps`].
+//! 5. Anything else → unclassified. A GitHub Enterprise Server
+//!    install on its own domain (`code.acme.internal`) is only known
+//!    once it is registered; a hostname that merely starts with
+//!    `ghe.` or `github.` is not treated as GitHub.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,8 +38,9 @@ pub enum RepoHostKind {
 /// API base URL. Used as a `HashMap` key in the daemon registry and
 /// embedded in ledger entries / `PrRef` values.
 ///
-/// Constructed via [`RepoHostId::github_com`], [`RepoHostId::ghe`], or
-/// [`RepoHostId::azure_devops`]; or via [`RepoHostId::from_browse_url`]
+/// Constructed via [`RepoHostId::github_com`], [`RepoHostId::ghe`],
+/// [`RepoHostId::ghe_com`] or [`RepoHostId::azure_devops`]; or via
+/// [`RepoHostId::resolve_browse_host`] / [`RepoHostId::from_browse_host`]
 /// for URL-driven dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RepoHostId {
@@ -90,30 +97,39 @@ impl RepoHostId {
         format!("{kind}:{}", self.host)
     }
 
-    /// Best-effort classification of a *browse* URL host (the `host`
-    /// portion of a URL like `https://ghe.example.com/owner/repo`).
+    /// GitHub Enterprise Cloud with data residency, hosted at
+    /// `<subdomain>.ghe.com`. API base is `https://api.<host>`.
+    pub fn ghe_com(host: impl Into<String>) -> Self {
+        let host = host.into();
+        let api_base = format!("https://api.{host}");
+        Self {
+            kind: RepoHostKind::GitHub,
+            api_base,
+            host,
+        }
+    }
+
+    /// Classification of a *browse* URL host (the `host` portion of a
+    /// URL like `https://github.com/owner/repo`) by well-known
+    /// hostname patterns only.
     ///
-    /// Returns `None` when the host doesn't match any known forge.
-    /// Callers should fall through to explicit configuration in that
-    /// case rather than guessing.
+    /// Returns `None` when the host doesn't match a known pattern,
+    /// including self-hosted GitHub Enterprise Server installs. Use
+    /// [`RepoHostId::resolve_browse_host`] to let explicitly
+    /// registered hosts take part.
     pub fn classify_host(host: &str) -> Option<RepoHostKind> {
         let host = host.to_ascii_lowercase();
-        if host == "github.com" || host == "www.github.com" {
+        if host == "github.com" || host == "www.github.com" || is_ghe_com(&host) {
             return Some(RepoHostKind::GitHub);
         }
         if host == "dev.azure.com" || host.ends_with(".visualstudio.com") {
             return Some(RepoHostKind::AzureDevOps);
         }
-        // Heuristic: `ghe.*` or `github.*` (GitHub Enterprise Server
-        // installs commonly use these prefixes). Conservative — only
-        // hits when the segment is the literal "ghe" or "github".
-        if host.starts_with("ghe.") || host.starts_with("github.") {
-            return Some(RepoHostKind::GitHub);
-        }
         None
     }
 
-    /// Build a [`RepoHostId`] from a browse-URL host string. Returns
+    /// Build a [`RepoHostId`] from a browse-URL host string using the
+    /// well-known patterns of [`RepoHostId::classify_host`]. Returns
     /// `None` when classification fails.
     pub fn from_browse_host(host: &str) -> Option<Self> {
         match Self::classify_host(host)? {
@@ -123,12 +139,34 @@ impl RepoHostId {
                 {
                     Some(Self::github_com())
                 } else {
-                    Some(Self::ghe(host))
+                    Some(Self::ghe_com(host.to_ascii_lowercase()))
                 }
             }
             RepoHostKind::AzureDevOps => Some(Self::azure_devops()),
         }
     }
+
+    /// Resolve a browse-URL host, consulting `registered` before any
+    /// hostname pattern: if a registered id's `host` matches
+    /// (case-insensitively), that id is returned as-is. Otherwise
+    /// falls back to [`RepoHostId::from_browse_host`].
+    pub fn resolve_browse_host<'a>(
+        host: &str,
+        registered: impl IntoIterator<Item = &'a RepoHostId>,
+    ) -> Option<Self> {
+        registered
+            .into_iter()
+            .find(|id| id.host.eq_ignore_ascii_case(host))
+            .cloned()
+            .or_else(|| Self::from_browse_host(host))
+    }
+}
+
+/// `<subdomain>.ghe.com`, the GitHub Enterprise Cloud data-residency
+/// domain. Expects a lower-cased host.
+fn is_ghe_com(host: &str) -> bool {
+    host.strip_suffix(".ghe.com")
+        .is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
 }
 
 impl std::fmt::Display for RepoHostId {
@@ -154,14 +192,87 @@ mod tests {
     }
 
     #[test]
-    fn classify_ghe() {
+    fn classify_ghe_com_data_residency() {
         assert_eq!(
-            RepoHostId::classify_host("ghe.example.com"),
+            RepoHostId::classify_host("acme.ghe.com"),
             Some(RepoHostKind::GitHub)
         );
         assert_eq!(
-            RepoHostId::classify_host("github.example.com"),
+            RepoHostId::classify_host("Acme.GHE.com"),
             Some(RepoHostKind::GitHub)
+        );
+        // Only a single subdomain label under ghe.com.
+        assert_eq!(RepoHostId::classify_host("ghe.com"), None);
+        assert_eq!(RepoHostId::classify_host("a.b.ghe.com"), None);
+        assert_eq!(RepoHostId::classify_host("acme.ghe.com.evil.io"), None);
+    }
+
+    #[test]
+    fn ghe_and_github_prefixes_are_not_classified() {
+        for host in [
+            "ghe.example.com",
+            "ghe.attacker.com",
+            "github.example.com",
+            "github.acme.io",
+            "code.acme.internal",
+            "acme.github.io",
+        ] {
+            assert_eq!(RepoHostId::classify_host(host), None, "{host}");
+            assert_eq!(RepoHostId::from_browse_host(host), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn ghe_com_api_base_uses_api_subdomain() {
+        assert_eq!(
+            RepoHostId::from_browse_host("acme.ghe.com"),
+            Some(RepoHostId::ghe_com("acme.ghe.com"))
+        );
+        assert_eq!(
+            RepoHostId::ghe_com("acme.ghe.com").api_base,
+            "https://api.acme.ghe.com"
+        );
+    }
+
+    #[test]
+    fn registered_host_wins_over_patterns() {
+        let corp = RepoHostId::ghe("code.acme.internal");
+        let registered = [RepoHostId::github_com(), corp.clone()];
+        assert_eq!(
+            RepoHostId::resolve_browse_host("code.acme.internal", &registered),
+            Some(corp.clone())
+        );
+        assert_eq!(
+            RepoHostId::resolve_browse_host("Code.Acme.Internal", &registered),
+            Some(corp)
+        );
+        // Unregistered look-alikes stay unclassified.
+        assert_eq!(
+            RepoHostId::resolve_browse_host("ghe.attacker.com", &registered),
+            None
+        );
+        // Patterns still apply when nothing is registered for the host.
+        assert_eq!(
+            RepoHostId::resolve_browse_host("dev.azure.com", &registered),
+            Some(RepoHostId::azure_devops())
+        );
+        assert_eq!(
+            RepoHostId::resolve_browse_host("acme.ghe.com", []),
+            Some(RepoHostId::ghe_com("acme.ghe.com"))
+        );
+    }
+
+    #[test]
+    fn registration_overrides_a_pattern_match() {
+        // An explicit entry for a *.ghe.com host keeps its own api_base.
+        let custom = RepoHostId {
+            kind: RepoHostKind::GitHub,
+            api_base: "https://proxy.acme.io/api/v3".into(),
+            host: "acme.ghe.com".into(),
+        };
+        assert_eq!(
+            RepoHostId::resolve_browse_host("acme.ghe.com", [&custom]),
+            Some(custom.clone())
         );
     }
 
@@ -210,8 +321,8 @@ mod tests {
             Some(RepoHostId::github_com())
         );
         assert_eq!(
-            RepoHostId::from_browse_host("ghe.example.com"),
-            Some(RepoHostId::ghe("ghe.example.com"))
+            RepoHostId::from_browse_host("acme.ghe.com"),
+            Some(RepoHostId::ghe_com("acme.ghe.com"))
         );
         assert_eq!(
             RepoHostId::from_browse_host("dev.azure.com"),
