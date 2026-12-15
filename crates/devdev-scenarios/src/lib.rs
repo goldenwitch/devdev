@@ -43,6 +43,16 @@ impl DaemonProcess {
     /// The scratch directory is owned by the caller (typically via
     /// [`tempfile::TempDir`]); this function never writes outside it.
     pub fn spawn(data_dir: &Path, from_checkpoint: bool) -> Result<Self> {
+        Self::spawn_with_args(data_dir, from_checkpoint, &[])
+    }
+
+    /// Like [`DaemonProcess::spawn`], appending `extra_args` to the
+    /// `devdev up` command line (e.g. `["--ghe-host", "ghe.acme.io"]`).
+    pub fn spawn_with_args(
+        data_dir: &Path,
+        from_checkpoint: bool,
+        extra_args: &[&str],
+    ) -> Result<Self> {
         let binary = devdev_binary_path()?;
 
         let mut cmd = Command::new(&binary);
@@ -55,10 +65,14 @@ impl DaemonProcess {
         if from_checkpoint {
             cmd.arg("--checkpoint");
         }
+        cmd.args(extra_args);
         // Make sure the child inherits no DEVDEV_HOME that would
         // override --data-dir. Scenarios set everything explicitly.
         cmd.env_remove("DEVDEV_HOME");
         cmd.env_remove("DEVDEV_GITHUB_ADAPTER");
+        // An ambient Azure DevOps PAT would register a live ADO
+        // adapter; scenarios assume none is configured.
+        cmd.env_remove("ADO_TOKEN");
 
         let child = cmd
             .spawn()

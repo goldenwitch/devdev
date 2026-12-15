@@ -15,11 +15,12 @@ use devdev_tasks::approval::{
 use devdev_tasks::events::EventBus;
 use devdev_tasks::ledger::IdempotencyLedger;
 use devdev_tasks::monitor_pr::MonitorPrTask;
+use devdev_tasks::pr_ref::PrRef;
 use devdev_tasks::registry::TaskRegistry;
 use devdev_tasks::repo_watch::RepoWatchTask;
 use devdev_workspace::Fs;
 
-use crate::credentials::CredentialStore;
+use crate::credentials::{CredentialStore, missing_credential_hint};
 use crate::host_registry::RepoHostRegistry;
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::router::{SessionHandle, SessionRouter};
@@ -29,14 +30,9 @@ use crate::runner::RouterRunner;
 pub struct DispatchContext {
     pub router: Arc<SessionRouter>,
     pub tasks: Arc<Mutex<TaskRegistry>>,
-    /// Default repo-host adapter used when the registry has no
-    /// entry for a given host id (typically GitHub.com). Kept as a
-    /// distinct field so legacy single-host code paths keep working
-    /// while multi-host preferences are still being plumbed.
-    pub github: Arc<dyn RepoHostAdapter>,
-    /// Multi-host adapter registry. `for_host(&host_id)` returns
-    /// the adapter for a specific host; falls through to `github`
-    /// when the host is unregistered.
+    /// Multi-host adapter registry. `for_host(&host_id)` returns the
+    /// adapter for a specific host. There is no fallback: a host with
+    /// no entry is rejected (see [`DispatchContext::adapter_for`]).
     pub host_registry: Arc<RepoHostRegistry>,
     /// Sender side of the approval channel, used by `devdev_ask` to
     /// request user approval before the agent takes external action.
@@ -70,7 +66,6 @@ impl DispatchContext {
     pub fn new(
         router: Arc<SessionRouter>,
         tasks: Arc<Mutex<TaskRegistry>>,
-        github: Arc<dyn RepoHostAdapter>,
         host_registry: Arc<RepoHostRegistry>,
         approval_gate: Arc<Mutex<ApprovalGate>>,
         approval_handle: Arc<Mutex<ApprovalHandle>>,
@@ -84,7 +79,6 @@ impl DispatchContext {
         Self {
             router,
             tasks,
-            github,
             host_registry,
             approval_gate,
             approval_handle,
@@ -102,15 +96,21 @@ impl DispatchContext {
         }
     }
 
-    /// Resolve the adapter for a host id, falling back to the
-    /// default `github` adapter when the registry has no entry.
-    /// Used by handlers to honour multi-host configuration without
-    /// breaking the legacy single-host smoke flow.
-    fn adapter_for(&self, host_id: &RepoHostId) -> Arc<dyn RepoHostAdapter> {
+    /// Resolve the adapter registered for `host_id`. A host with no
+    /// registry entry is an error whose message names the missing
+    /// credential and how to provide it; it is never routed through
+    /// another host's adapter.
+    pub fn adapter_for(&self, host_id: &RepoHostId) -> Result<Arc<dyn RepoHostAdapter>, String> {
         self.host_registry
             .for_host(host_id)
             .cloned()
-            .unwrap_or_else(|| Arc::clone(&self.github))
+            .ok_or_else(|| {
+                format!(
+                    "no credential for {}: {}",
+                    host_id.host,
+                    missing_credential_hint(host_id)
+                )
+            })
     }
 
     /// Set a custom approval timeout (useful for tests). Rebuilds the
@@ -253,32 +253,31 @@ impl DispatchContext {
             Ok(p) => p,
             Err(e) => return IpcResponse::err(req.id, -32602, format!("invalid PR ref: {e}")),
         };
-        let adapter = self.adapter_for(&parsed.host_id);
+        let adapter = match self.adapter_for(&parsed.host_id) {
+            Ok(a) => a,
+            Err(msg) => return IpcResponse::err(req.id, -32602, msg),
+        };
 
-        match MonitorPrTask::new(
+        let task =
+            MonitorPrTask::from_pr_ref(task_id.clone(), parsed, adapter, runner, &self.event_bus);
+        let pr = task.pr_ref().clone();
+        registry.add(Box::new(task));
+        drop(registry);
+        self.monitor_pr_ids.lock().await.insert(
+            (
+                pr.host_id.clone(),
+                pr.owner.clone(),
+                pr.repo.clone(),
+                pr.number,
+            ),
             task_id.clone(),
-            &pr_ref_str,
-            adapter,
-            runner,
-            &self.event_bus,
-        ) {
-            Ok(task) => {
-                let pr = task.pr_ref().clone();
-                registry.add(Box::new(task));
-                drop(registry);
-                self.monitor_pr_ids.lock().await.insert(
-                    (pr.host_id.clone(), pr.owner.clone(), pr.repo.clone(), pr.number),
-                    task_id.clone(),
-                );
-                IpcResponse::ok(
-                    req.id,
-                    json!({
-                        "task_id": task_id,
-                    }),
-                )
-            }
-            Err(e) => IpcResponse::err(req.id, -1, e.to_string()),
-        }
+        );
+        IpcResponse::ok(
+            req.id,
+            json!({
+                "task_id": task_id,
+            }),
+        )
     }
 
     /// "repo/watch" — start a `RepoWatchTask` for `(host, owner, repo)`.
@@ -287,6 +286,9 @@ impl DispatchContext {
     /// existing task id without spawning a duplicate watcher.
     /// `params.host` is optional and defaults to `github.com`; when
     /// supplied it must be classifiable by `RepoHostId::from_browse_host`.
+    /// The host must also have a registered adapter (i.e. a credential
+    /// at boot); otherwise the call fails with a `-32602` error naming
+    /// the missing credential.
     async fn handle_repo_watch(&self, req: IpcRequest) -> IpcResponse {
         let owner = match req.params["owner"].as_str() {
             Some(s) => s.to_string(),
@@ -323,6 +325,11 @@ impl DispatchContext {
             }
         }
 
+        let adapter = match self.adapter_for(&host_id) {
+            Ok(a) => a,
+            Err(msg) => return IpcResponse::err(req.id, -32602, msg),
+        };
+
         let mut registry = self.tasks.lock().await;
         let task_id = registry.next_id();
         let task = RepoWatchTask::new(
@@ -330,7 +337,7 @@ impl DispatchContext {
             host_id.clone(),
             owner.clone(),
             repo.clone(),
-            self.adapter_for(&host_id),
+            adapter,
             Arc::clone(&self.ledger),
             self.event_bus.clone(),
         )
@@ -414,26 +421,25 @@ impl DispatchContext {
             }
         }
 
-        // Build a PrRef directly so we honour the host_id without
-        // round-tripping through a string parser. MonitorPrTask
-        // currently re-parses a string — keep it stable for now and
-        // pass the shorthand form (event coordinator only fires for
-        // GitHub today; ADO/GHE event sources will pass full URLs
-        // when Phase 5 wires the registry through this path).
-        let pr_ref_str = format!("{owner}/{repo}#{number}");
+        let adapter = self.adapter_for(host_id)?;
+
+        // Build the PrRef from its parts so the event's host_id is
+        // kept as-is. A shorthand `owner/repo#n` round-trip would
+        // reparse as github.com and the task would never match the
+        // non-github events that created it.
+        let pr_ref = PrRef {
+            host_id: host_id.clone(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+        };
         let mut registry = self.tasks.lock().await;
         let task_id = registry.next_id();
         let runner = Arc::new(RouterRunner::new(Arc::clone(&self.router), task_id.clone()))
             as Arc<dyn devdev_tasks::agent::AgentRunner>;
 
-        let task = MonitorPrTask::new(
-            task_id.clone(),
-            &pr_ref_str,
-            self.adapter_for(host_id),
-            runner,
-            &self.event_bus,
-        )
-        .map_err(|e| e.to_string())?;
+        let task =
+            MonitorPrTask::from_pr_ref(task_id.clone(), pr_ref, adapter, runner, &self.event_bus);
         registry.add(Box::new(task));
         drop(registry);
 

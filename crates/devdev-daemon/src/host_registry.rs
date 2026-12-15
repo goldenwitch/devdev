@@ -1,9 +1,14 @@
 //! Routes `RepoHostAdapter` lookups by `RepoHostId`.
 //!
 //! The registry is the single source of truth for "given this PR
-//! URL or host id, which adapter speaks its API?". It owns no
-//! credential material; tokens flow through [`crate::credentials`]
-//! and are correlated by the same [`RepoHostId`] keys.
+//! URL or host id, which adapter speaks its API?". There is no
+//! default adapter: a host with no entry has no adapter, and callers
+//! must surface that as an error rather than route elsewhere.
+//!
+//! `devdev up` builds it with [`RepoHostRegistry::from_credentials`]:
+//! one adapter per host that has a credential in the
+//! [`crate::credentials::CredentialStore`], correlated by the same
+//! [`RepoHostId`] keys.
 //!
 //! ## Identity model
 //!
@@ -25,8 +30,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use devdev_integrations::RepoHostAdapter;
-use devdev_integrations::host::RepoHostId;
+use devdev_integrations::host::{RepoHostId, RepoHostKind};
+use devdev_integrations::{AzureDevOpsAdapter, GitHubAdapter, RepoHostAdapter};
+
+use crate::credentials::CredentialStore;
 
 /// Read-only registry of [`RepoHostAdapter`]s keyed by [`RepoHostId`].
 ///
@@ -53,6 +60,12 @@ impl RepoHostRegistry {
     /// never hit the adapter lookup path.
     pub fn empty() -> Self {
         Self::from_map(HashMap::new())
+    }
+
+    /// One live adapter per credentialed host in `credentials`. Hosts
+    /// without a credential get no entry.
+    pub fn from_credentials(credentials: &CredentialStore) -> Self {
+        RepoHostRegistryBuilder::from_credentials(credentials).build()
     }
 
     /// Convenience constructor for the common single-host case.
@@ -119,6 +132,23 @@ pub struct RepoHostRegistryBuilder {
 impl RepoHostRegistryBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start from one live adapter per credentialed host in
+    /// `credentials` (see [`RepoHostRegistry::from_credentials`]).
+    pub fn from_credentials(credentials: &CredentialStore) -> Self {
+        let mut builder = Self::new();
+        for (host_id, cred) in credentials.iter() {
+            let token = cred.token().expose().to_string();
+            let adapter: Arc<dyn RepoHostAdapter> = match host_id.kind {
+                RepoHostKind::GitHub => Arc::new(GitHubAdapter::new(host_id.clone(), token)),
+                RepoHostKind::AzureDevOps => {
+                    Arc::new(AzureDevOpsAdapter::with_host(host_id.clone(), token))
+                }
+            };
+            builder.insert(host_id.clone(), adapter);
+        }
+        builder
     }
 
     pub fn with(mut self, host_id: RepoHostId, adapter: Arc<dyn RepoHostAdapter>) -> Self {
@@ -293,6 +323,40 @@ mod tests {
             .with(id.clone(), stub(id.clone()))
             .build();
         assert_eq!(r.for_host(&id).unwrap().host_id(), &id);
+    }
+
+    #[test]
+    fn from_credentials_registers_only_credentialed_hosts() {
+        let gh = RepoHostId::github_com();
+        let r = RepoHostRegistry::from_credentials(&CredentialStore::with_entry(
+            gh.clone(),
+            "ghp_test",
+        ));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.for_host(&gh).expect("github.com").host_id(), &gh);
+        assert!(r.for_host(&RepoHostId::azure_devops()).is_none());
+        assert!(r.for_host(&RepoHostId::ghe("ghe.acme.io")).is_none());
+    }
+
+    #[test]
+    fn from_credentials_picks_adapter_by_kind() {
+        use crate::credentials::{Credential, TokenSource};
+        let ghe = RepoHostId::ghe("ghe.acme.io");
+        let ado = RepoHostId::azure_devops();
+        let store = CredentialStore::with_entries([
+            Credential::new(ghe.clone(), "ghe-tok", TokenSource::Injected),
+            Credential::new(ado.clone(), "ado-pat", TokenSource::Injected),
+        ]);
+        let r = RepoHostRegistry::from_credentials(&store);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.for_host(&ghe).expect("ghe").host_id(), &ghe);
+        assert_eq!(r.for_host(&ado).expect("ado").host_id(), &ado);
+        assert!(r.for_host(&RepoHostId::github_com()).is_none());
+    }
+
+    #[test]
+    fn from_credentials_on_empty_store_is_empty() {
+        assert!(RepoHostRegistry::from_credentials(&CredentialStore::empty()).is_empty());
     }
 
     #[test]

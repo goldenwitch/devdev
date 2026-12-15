@@ -22,7 +22,8 @@ the **dispatch layer** never collides identities across hosts.
 
 ## Steps
 
-1. Run `devdev up --data-dir <tmp> --github mock` and wait for the
+1. Run `devdev up --data-dir <tmp> --github mock --ghe-host
+   ghe.acme.io` (no `ADO_TOKEN` in the environment) and wait for the
    daemon's port file to appear.
 2. IPC `repo/watch` with `{owner: "platform", repo: "api"}`
    (default host: `github.com`).
@@ -49,6 +50,9 @@ the **dispatch layer** never collides identities across hosts.
 * `repo/watch` with `host: "gitlab.example.com"` returns a
   `-32602` error ("not a recognised repo host") — unknown hosts
   are hard rejections, not silent github.com fallbacks.
+* `repo/watch` with `host: "dev.azure.com"` returns a `-32602`
+  error whose message names `ADO_TOKEN` — a recognised host with
+  no credential (and so no adapter) is rejected too.
 
 ## Guards against
 
@@ -58,6 +62,8 @@ the **dispatch layer** never collides identities across hosts.
   classifies an unrelated forge as github/ghe/ado.
 * A future credential-routing bug that surfaces a github.com token
   in response to a `host: "ghe.acme.io"` ask.
+* A registry that falls back to the github.com adapter for hosts it
+  has no adapter for.
 
 ## Notes
 

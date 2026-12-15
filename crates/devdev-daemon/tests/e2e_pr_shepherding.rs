@@ -132,7 +132,22 @@ struct E2EHarness {
 }
 
 impl E2EHarness {
+    /// Harness whose registry serves github.com from a mock adapter.
     async fn new() -> Self {
+        let gh = Arc::new(test_github("sha-initial-001"));
+        let github: Arc<dyn devdev_integrations::RepoHostAdapter> =
+            Arc::clone(&gh) as Arc<dyn devdev_integrations::RepoHostAdapter>;
+        let host_registry = devdev_daemon::host_registry::RepoHostRegistry::single(
+            devdev_integrations::host::RepoHostId::github_com(),
+            github,
+        );
+        Self::with_host_registry(host_registry).await
+    }
+
+    async fn with_host_registry(
+        host_registry: devdev_daemon::host_registry::RepoHostRegistry,
+    ) -> Self {
+        let host_registry = Arc::new(host_registry);
         let tmp = tempfile::tempdir().unwrap();
         let config = DaemonConfig {
             data_dir: tmp.path().to_path_buf(),
@@ -141,14 +156,6 @@ impl E2EHarness {
         };
 
         let daemon = Daemon::start(config, false).await.unwrap();
-
-        let gh = Arc::new(test_github("sha-initial-001"));
-        let github: Arc<dyn devdev_integrations::RepoHostAdapter> =
-            Arc::clone(&gh) as Arc<dyn devdev_integrations::RepoHostAdapter>;
-        let host_registry = Arc::new(devdev_daemon::host_registry::RepoHostRegistry::single(
-            devdev_integrations::host::RepoHostId::github_com(),
-            Arc::clone(&github),
-        ));
 
         let backend = Arc::new(FakeAgentBackend::new());
         let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
@@ -172,7 +179,6 @@ impl E2EHarness {
             DispatchContext::new(
                 Arc::clone(&router),
                 Arc::clone(&registry),
-                github,
                 host_registry,
                 approval_gate,
                 approval_handle,
@@ -444,6 +450,158 @@ async fn repo_unwatch_ipc_cancels_task() {
     )
     .await;
     assert!(resp2.error.is_some());
+
+    harness.stop().await;
+}
+
+// ── Registry without a default adapter ─────────────────────────
+
+/// A daemon whose only credential is for github.com.
+async fn github_only_harness() -> E2EHarness {
+    use devdev_daemon::credentials::CredentialStore;
+    use devdev_daemon::host_registry::RepoHostRegistry;
+    use devdev_integrations::host::RepoHostId;
+    let creds = CredentialStore::with_entry(RepoHostId::github_com(), "ghp_test");
+    E2EHarness::with_host_registry(RepoHostRegistry::from_credentials(&creds)).await
+}
+
+#[tokio::test]
+async fn repo_watch_unregistered_host_names_missing_credential() {
+    let harness = github_only_harness().await;
+    let before = raw_ipc(harness.port, "status", json!({}))
+        .await
+        .result
+        .unwrap()["tasks"]
+        .clone();
+
+    // dev.azure.com/foo/proj/_git/bar against a github.com-only daemon.
+    let resp = raw_ipc(
+        harness.port,
+        "repo/watch",
+        json!({ "owner": "foo/proj", "repo": "bar", "host": "dev.azure.com" }),
+    )
+    .await;
+    assert!(
+        resp.result.is_none(),
+        "ADO watch must not succeed: {:?}",
+        resp.result
+    );
+    let err = resp.error.expect("error payload");
+    assert_eq!(err.code, -32602);
+    assert!(err.message.contains("dev.azure.com"), "{}", err.message);
+    assert!(err.message.contains("ADO_TOKEN"), "{}", err.message);
+
+    // Same for a GHE host nobody configured.
+    let resp = raw_ipc(
+        harness.port,
+        "repo/watch",
+        json!({ "owner": "o", "repo": "r", "host": "ghe.acme.io" }),
+    )
+    .await;
+    let err = resp.error.expect("GHE watch must fail");
+    assert!(
+        err.message.contains("--ghe-host ghe.acme.io"),
+        "{}",
+        err.message
+    );
+
+    // No task was created for either rejected watch.
+    let after = raw_ipc(harness.port, "status", json!({}))
+        .await
+        .result
+        .unwrap()["tasks"]
+        .clone();
+    assert_eq!(before, after);
+
+    // The credentialed host still works.
+    let resp = raw_ipc(
+        harness.port,
+        "repo/watch",
+        json!({ "owner": "o", "repo": "r" }),
+    )
+    .await;
+    assert!(
+        resp.error.is_none(),
+        "github.com watch failed: {:?}",
+        resp.error
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn task_add_for_unregistered_host_names_missing_credential() {
+    use devdev_daemon::host_registry::RepoHostRegistry;
+    use devdev_integrations::host::RepoHostId;
+    let ado = RepoHostId::azure_devops();
+    let harness = E2EHarness::with_host_registry(RepoHostRegistry::single(
+        ado.clone(),
+        Arc::new(MockAdapter::with_host(ado)),
+    ))
+    .await;
+
+    let resp = raw_ipc(
+        harness.port,
+        "task/add",
+        json!({"description": "Monitor PR test-org/test-repo#1"}),
+    )
+    .await;
+    let err = resp
+        .error
+        .expect("github.com task must fail without a credential");
+    assert_eq!(err.code, -32602);
+    assert!(err.message.contains("GH_TOKEN"), "{}", err.message);
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn coordinator_keeps_host_id_for_non_github_events() {
+    use devdev_daemon::host_registry::RepoHostRegistry;
+    use devdev_integrations::host::RepoHostId;
+    let ado = RepoHostId::azure_devops();
+    let mut pr = test_pr("ado-sha-1");
+    pr.number = 9;
+    let adapter = MockAdapter::with_host(ado.clone())
+        .with_pr("contoso/widgets", "api", pr)
+        .with_diff("contoso/widgets", "api", 9, "diff --git a/x b/x");
+    let harness =
+        E2EHarness::with_host_registry(RepoHostRegistry::single(ado.clone(), Arc::new(adapter)))
+            .await;
+
+    // An ADO PR event with no MonitorPrTask yet: the coordinator
+    // creates one and replays the event onto the bus.
+    harness.bus.publish(DaemonEvent::PrOpened {
+        host_id: ado.clone(),
+        owner: "contoso/widgets".into(),
+        repo: "api".into(),
+        number: 9,
+        head_sha: "ado-sha-1".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.advance_polls(1).await;
+
+    // The task only sees the replayed event if its PrRef kept the
+    // ADO host id (a github.com PrRef would never match).
+    let prompts = harness.backend.prompts.lock().unwrap().clone();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "ADO PR event should prompt the agent once"
+    );
+    assert!(
+        prompts[0].contains("contoso/widgets/api#9"),
+        "{}",
+        prompts[0]
+    );
+
+    // A second event for the same PR reuses the task (same key).
+    let (_, created) = harness
+        .ctx
+        .ensure_monitor_pr_task(&ado, "contoso/widgets", "api", 9)
+        .await
+        .unwrap();
+    assert!(!created);
 
     harness.stop().await;
 }

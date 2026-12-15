@@ -153,16 +153,13 @@ helpful error, not retry on a different host).
 
 ## Open follow-ups
 
-- **Preferences-driven registry seeding.** Today `devdev up` seeds
-  the registry with one entry: github.com → the default adapter.
-  A `[[repo]]` block in `.devdev/preferences.toml` should let
-  users register additional GHE/ADO hosts at boot, each with its
-  own credential provider chain.
-- **Per-host credential provider chains.** `EnvVarProvider` and
-  `GhCliProvider` are wired up for github.com only; GHE/ADO hosts
-  need their own `EnvVarProvider` (e.g. `GHE_TOKEN_<host>`,
-  `AZURE_DEVOPS_PAT`) and `AzCliProvider` instances appended to
-  the snapshot at boot.
+- **Preferences-driven registry seeding.** `devdev up` builds the
+  registry from the credential snapshot: one adapter per host with a
+  credential (github.com via `GH_TOKEN` / `gh`, each `--ghe-host`
+  via `GH_ENTERPRISE_TOKEN` / `gh auth token --hostname`, Azure
+  DevOps via `ADO_TOKEN`), and no default fallback. A `[[repo]]`
+  block in `.devdev/preferences.toml` could replace the `--ghe-host`
+  flag as the place GHE hosts are declared.
 - **Event coordinator routing.** `ensure_monitor_pr_task` accepts
   a `&RepoHostId` but the only event source today
   (`RepoWatchTask`) only fires for the host its own watch is

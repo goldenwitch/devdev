@@ -96,6 +96,7 @@ fn up_args(data_dir: &Path, agent_program: String) -> UpArgs {
         foreground: true,
         // Mock adapter: this test isn't about GitHub.
         github: Some("mock".into()),
+        ghe_host: Vec::new(),
         agent_program,
         // Clap defaults apply: `--acp --allow-all-tools`.
         agent_arg: vec!["--acp".into(), "--allow-all-tools".into()],
