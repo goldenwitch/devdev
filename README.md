@@ -82,8 +82,17 @@ devdev down                            # stops the daemon
 ```
 
 DevDev expects a logged-in [GitHub Copilot CLI](https://github.com/github/copilot-cli)
-(`copilot --acp` must work) and, for GitHub adapters, either a
-`gh auth login` session or a `GH_TOKEN` / `GITHUB_TOKEN` env var.
+(`copilot --acp` must work). `devdev up` serves only the repo hosts
+it finds a credential for when it starts:
+
+| Host | Credential |
+|------|------------|
+| github.com | `GH_TOKEN`, or a `gh auth login` session |
+| GitHub Enterprise Server | `devdev up --ghe-host <host>` plus `GH_ENTERPRISE_TOKEN`, or `gh auth login --hostname <host>` |
+| Azure DevOps | `ADO_TOKEN` (a personal access token) |
+
+Watching a repo on a host without a credential fails with a message
+saying which credential to provide.
 When the agent wants to post a review or comment it calls the
 `devdev_ask` MCP tool; the daemon prompts you for approval and, on
 “yes”, hands the agent a short-lived `gh` token to act with.

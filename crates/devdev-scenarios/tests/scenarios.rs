@@ -309,7 +309,9 @@ async fn s08_multi_host_registry_routes_by_host() {
     let scratch = Scratch::new();
     let before = DirSnapshot::capture(scratch.outer()).expect("snapshot before");
 
-    let mut daemon = DaemonProcess::spawn(&scratch.data_dir, false).expect("devdev up");
+    let mut daemon =
+        DaemonProcess::spawn_with_args(&scratch.data_dir, false, &["--ghe-host", "ghe.acme.io"])
+            .expect("devdev up");
 
     let task_count = |v: &serde_json::Value| -> u64 {
         v.get("tasks")
@@ -396,6 +398,32 @@ async fn s08_multi_host_registry_routes_by_host() {
     assert!(resp.result.is_none(), "unknown host must error, not succeed");
     let err = resp.error.expect("error payload");
     assert_eq!(err.code, -32602, "expected invalid-params code");
+
+    // A known host with no adapter (no ADO_TOKEN at boot) is also a
+    // hard rejection that names the missing credential.
+    let mut client = daemon.connect().await.expect("connect ado");
+    let resp = client
+        .request(
+            "repo/watch",
+            serde_json::json!({
+                "owner": "foo/proj",
+                "repo": "bar",
+                "host": "dev.azure.com",
+            }),
+        )
+        .await
+        .expect("repo/watch ado");
+    assert!(
+        resp.result.is_none(),
+        "uncredentialed host must error, not succeed"
+    );
+    let err = resp.error.expect("error payload");
+    assert_eq!(err.code, -32602, "expected invalid-params code");
+    assert!(
+        err.message.contains("ADO_TOKEN"),
+        "hint missing: {}",
+        err.message
+    );
 
     // Step 6: unwatch the github.com entry. The GHE one must persist.
     let mut client = daemon.connect().await.expect("connect unwatch gh");

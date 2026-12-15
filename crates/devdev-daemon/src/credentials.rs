@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use devdev_integrations::host::RepoHostId;
+use devdev_integrations::host::{RepoHostId, RepoHostKind};
 use tokio::process::Command;
 
 /// A `String` newtype whose `Debug`/`Display` impls redact the value.
@@ -211,9 +211,10 @@ impl CredentialProvider for EnvVarProvider {
     }
 }
 
-/// Shells out to `gh auth token`. Only meaningful for github.com;
-/// GHE installs need explicit env vars (or a future GHE-aware CLI
-/// provider) since `gh` doesn't model multi-host credentials cleanly.
+/// Shells out to `gh auth token`. For any host other than
+/// `github.com` (i.e. a GitHub Enterprise Server install) it passes
+/// `--hostname <host>`, which reads the session created by
+/// `gh auth login --hostname <host>`.
 pub struct GhCliProvider {
     host_id: RepoHostId,
     timeout: Duration,
@@ -243,6 +244,9 @@ impl CredentialProvider for GhCliProvider {
     async fn fetch(&self) -> std::io::Result<Option<Credential>> {
         let mut cmd = Command::new("gh");
         cmd.arg("auth").arg("token");
+        if self.host_id != RepoHostId::github_com() {
+            cmd.arg("--hostname").arg(&self.host_id.host);
+        }
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         let output = match tokio::time::timeout(self.timeout, cmd.output()).await {
@@ -329,6 +333,62 @@ impl CredentialProvider for AzCliProvider {
                 TokenSource::AzCli,
             )))
         }
+    }
+}
+
+// ── Default provider chains ─────────────────────────────────────
+
+/// Environment variable holding the github.com token.
+pub const GITHUB_TOKEN_VAR: &str = "GH_TOKEN";
+/// Environment variable holding the token for every GitHub Enterprise
+/// Server host passed to `devdev up --ghe-host` (same name `gh` uses).
+pub const GHE_TOKEN_VAR: &str = "GH_ENTERPRISE_TOKEN";
+/// Environment variable holding an Azure DevOps personal access token.
+pub const ADO_TOKEN_VAR: &str = "ADO_TOKEN";
+
+/// The provider chain `devdev up` samples, in priority order:
+///
+/// * `github.com` — [`GITHUB_TOKEN_VAR`], then `gh auth token`.
+/// * each host in `ghe_hosts` — [`GHE_TOKEN_VAR`], then
+///   `gh auth token --hostname <host>`.
+/// * `dev.azure.com` — [`ADO_TOKEN_VAR`] (a PAT; the ADO adapter
+///   authenticates with HTTP Basic, so `az`-issued bearer tokens are
+///   not used here).
+///
+/// Keep [`missing_credential_hint`] in step with this list.
+pub fn default_providers(ghe_hosts: &[RepoHostId]) -> Vec<Arc<dyn CredentialProvider>> {
+    let github = RepoHostId::github_com();
+    let mut providers: Vec<Arc<dyn CredentialProvider>> = vec![
+        Arc::new(EnvVarProvider::new(github.clone(), GITHUB_TOKEN_VAR)),
+        Arc::new(GhCliProvider::new(github)),
+    ];
+    for host in ghe_hosts {
+        providers.push(Arc::new(EnvVarProvider::new(host.clone(), GHE_TOKEN_VAR)));
+        providers.push(Arc::new(GhCliProvider::new(host.clone())));
+    }
+    providers.push(Arc::new(EnvVarProvider::new(
+        RepoHostId::azure_devops(),
+        ADO_TOKEN_VAR,
+    )));
+    providers
+}
+
+/// One-line, user-facing instruction for supplying a credential for
+/// `host_id` through [`default_providers`]. Used in errors for hosts
+/// that have no adapter because no credential was found at boot.
+pub fn missing_credential_hint(host_id: &RepoHostId) -> String {
+    match host_id.kind {
+        RepoHostKind::AzureDevOps => format!(
+            "set {ADO_TOKEN_VAR} to an Azure DevOps personal access token and restart `devdev up`"
+        ),
+        RepoHostKind::GitHub if *host_id == RepoHostId::github_com() => {
+            format!("set {GITHUB_TOKEN_VAR} or run `gh auth login`, then restart `devdev up`")
+        }
+        RepoHostKind::GitHub => format!(
+            "restart `devdev up` with `--ghe-host {host}` and either set {GHE_TOKEN_VAR} \
+             or run `gh auth login --hostname {host}`",
+            host = host_id.host
+        ),
     }
 }
 
@@ -568,6 +628,23 @@ mod tests {
     }
 
     // ── with_entries / with_entry ──────────────────────────────
+
+    #[test]
+    fn default_providers_cover_github_ghe_and_ado() {
+        let ghe = RepoHostId::ghe("ghe.acme.io");
+        let providers = default_providers(std::slice::from_ref(&ghe));
+        let hosts: Vec<&RepoHostId> = providers.iter().map(|p| p.host_id()).collect();
+        assert_eq!(hosts, vec![&gh(), &gh(), &ghe, &ghe, &ado()]);
+    }
+
+    #[test]
+    fn missing_credential_hint_names_the_variable_per_host() {
+        assert!(missing_credential_hint(&gh()).contains(GITHUB_TOKEN_VAR));
+        assert!(missing_credential_hint(&ado()).contains(ADO_TOKEN_VAR));
+        let ghe = missing_credential_hint(&RepoHostId::ghe("ghe.acme.io"));
+        assert!(ghe.contains(GHE_TOKEN_VAR), "{ghe}");
+        assert!(ghe.contains("--ghe-host ghe.acme.io"), "{ghe}");
+    }
 
     #[test]
     fn with_entry_round_trips() {

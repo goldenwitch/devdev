@@ -22,6 +22,7 @@ fn up_args(data_dir: &Path) -> UpArgs {
         checkpoint: false,
         foreground: true,
         github: Some("mock".into()),
+        ghe_host: Vec::new(),
         agent_program: "copilot".into(),
         agent_arg: Vec::new(),
     }

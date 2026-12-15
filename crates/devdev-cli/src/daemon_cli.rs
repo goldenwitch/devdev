@@ -29,13 +29,16 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use tokio::sync::{Mutex, watch};
 
+use devdev_daemon::credentials::{CredentialStore, default_providers, missing_credential_hint};
 use devdev_daemon::dispatch::{DispatchContext, spawn_event_coordinator};
+use devdev_daemon::host_registry::{RepoHostRegistry, RepoHostRegistryBuilder};
 use devdev_daemon::ipc::{IpcClient, IpcServer, read_port};
 use devdev_daemon::ledger::NdjsonLedger;
 use devdev_daemon::mcp::{DaemonToolProvider, McpServer};
 use devdev_daemon::router::SessionRouter;
 use devdev_daemon::{Daemon, DaemonConfig, DaemonError, server};
-use devdev_integrations::{GitHubAdapter, MockAdapter, RepoHostAdapter};
+use devdev_integrations::host::{RepoHostId, RepoHostKind};
+use devdev_integrations::{MockAdapter, RepoHostAdapter};
 use devdev_tasks::approval::{ApprovalPolicy, approval_channel};
 use devdev_tasks::events::EventBus;
 use devdev_tasks::registry::TaskRegistry;
@@ -62,8 +65,16 @@ pub struct UpArgs {
     pub foreground: bool,
 
     /// GitHub adapter backend. Overrides `$DEVDEV_GITHUB_ADAPTER`.
+    /// `mock` serves github.com and every `--ghe-host` from an
+    /// in-memory mock; Azure DevOps is unaffected.
     #[arg(long, value_parser = ["live", "mock"])]
     pub github: Option<String>,
+
+    /// GitHub Enterprise Server host to serve, e.g. `ghe.acme.io`.
+    /// Repeatable. Its token is read from `GH_ENTERPRISE_TOKEN`, else
+    /// from `gh auth token --hostname <HOST>`.
+    #[arg(long = "ghe-host", value_name = "HOST")]
+    pub ghe_host: Vec<String>,
 
     /// Agent program (only used once the session backend is wired).
     #[arg(long, default_value = "copilot")]
@@ -176,46 +187,67 @@ fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
     explicit.unwrap_or_else(DaemonConfig::default_data_dir)
 }
 
-/// Build the default repo-host adapter from environment.
+/// Whether GitHub-family hosts are served by the mock adapter.
 ///
 /// Selection precedence: explicit `flag` > `DEVDEV_REPO_HOST_ADAPTER`
 /// env var > `DEVDEV_GITHUB_ADAPTER` (legacy alias) > `"live"`.
-/// `"live"` resolves to a github.com [`GitHubAdapter`] using the
-/// `CredentialStore` snapshot (which already considered `GH_TOKEN`
-/// and the `gh` CLI); if no credential is available we fall back to
-/// the host-agnostic [`MockAdapter`] so dev/test flows still
-/// progress.
-///
-/// Multi-host wiring (GHE, ADO) is configured per repo in
-/// preferences and resolved through the daemon-side host registry;
-/// this function only seeds the *default* adapter for the legacy
-/// single-host code paths that haven't migrated yet.
-fn select_github_adapter(
-    flag: Option<&str>,
-    credentials: &devdev_daemon::credentials::CredentialStore,
-) -> Arc<dyn RepoHostAdapter> {
-    use devdev_integrations::host::RepoHostId;
-
+fn github_backend_is_mock(flag: Option<&str>) -> bool {
     let choice = flag
         .map(ToOwned::to_owned)
         .or_else(|| std::env::var("DEVDEV_REPO_HOST_ADAPTER").ok())
         .or_else(|| std::env::var("DEVDEV_GITHUB_ADAPTER").ok())
         .unwrap_or_else(|| "live".to_string());
+    choice == "mock"
+}
 
-    match choice.as_str() {
-        "mock" => Arc::new(MockAdapter::new()),
-        _ => match credentials.get(&RepoHostId::github_com()) {
-            Some(cred) => Arc::new(GitHubAdapter::github_com(
-                cred.token().expose().to_string(),
-            )),
-            None => {
-                eprintln!(
-                    "devdev: no github.com credential available; falling back to mock adapter (set GH_TOKEN or run `gh auth login`)"
-                );
-                Arc::new(MockAdapter::new())
-            }
-        },
+/// Turn `--ghe-host` values into GitHub Enterprise Server host ids.
+///
+/// Each value must be a bare host name (no scheme, path or spaces)
+/// and must not be a github.com or Azure DevOps host. Duplicates are
+/// dropped; host names are compared case-insensitively.
+fn parse_ghe_hosts(raw: &[String]) -> Result<Vec<RepoHostId>> {
+    let mut out: Vec<RepoHostId> = Vec::new();
+    for value in raw {
+        let host = value.trim().to_ascii_lowercase();
+        if host.is_empty() || host.contains(['/', ':', ' ']) {
+            return Err(anyhow!(
+                "--ghe-host {value:?}: expected a bare host name such as ghe.acme.io"
+            ));
+        }
+        if let Some(known) = RepoHostId::from_browse_host(&host)
+            && (known == RepoHostId::github_com() || known.kind == RepoHostKind::AzureDevOps)
+        {
+            return Err(anyhow!(
+                "--ghe-host {value:?}: {} is not a GitHub Enterprise Server host",
+                known.host
+            ));
+        }
+        let id = RepoHostId::ghe(host);
+        if !out.contains(&id) {
+            out.push(id);
+        }
     }
+    Ok(out)
+}
+
+/// Build the daemon's host registry: one live adapter per host that
+/// has a credential in `credentials`. With the mock GitHub backend,
+/// github.com and each of `ghe_hosts` are served by a [`MockAdapter`]
+/// instead, credential or not. Hosts left without an adapter are
+/// rejected by `repo/watch` / `task/add`, never routed elsewhere.
+fn build_host_registry(
+    mock_github: bool,
+    ghe_hosts: &[RepoHostId],
+    credentials: &CredentialStore,
+) -> RepoHostRegistry {
+    let mut builder = RepoHostRegistryBuilder::from_credentials(credentials);
+    if mock_github {
+        for host_id in std::iter::once(RepoHostId::github_com()).chain(ghe_hosts.iter().cloned()) {
+            let mock: Arc<dyn RepoHostAdapter> = Arc::new(MockAdapter::with_host(host_id.clone()));
+            builder.insert(host_id, mock);
+        }
+    }
+    builder.build()
 }
 
 /// Helper alias used while the agent integration evolved; the actual
@@ -246,6 +278,7 @@ async fn connect_ipc(data_dir: &Path) -> Result<IpcClient> {
 /// function is just the composition root.
 pub async fn run_up(args: UpArgs) -> Result<()> {
     let data_dir = resolve_data_dir(args.data_dir.clone());
+    let ghe_hosts = parse_ghe_hosts(&args.ghe_host)?;
 
     let config = DaemonConfig {
         data_dir: data_dir.clone(),
@@ -295,30 +328,7 @@ pub async fn run_up(args: UpArgs) -> Result<()> {
     // immutable; mutating env vars or `gh auth login`-ing will not
     // affect tokens served from the snapshot until the daemon
     // restarts.
-    let credentials = {
-        use devdev_daemon::credentials::{
-            CredentialProvider, CredentialStore, EnvVarProvider, GhCliProvider,
-        };
-        use devdev_integrations::host::RepoHostId;
-
-        let github = RepoHostId::github_com();
-        // Env var first (deterministic, scriptable), then `gh` CLI.
-        let providers: Vec<Arc<dyn CredentialProvider>> = vec![
-            Arc::new(EnvVarProvider::new(github.clone(), "GH_TOKEN")),
-            Arc::new(GhCliProvider::new(github.clone())),
-        ];
-        let store = CredentialStore::snapshot(providers).await;
-        match store.get(&github) {
-            Some(c) => eprintln!(
-                "DevDev: github.com credential captured (source: {:?}); devdev_ask will release on approval",
-                c.source()
-            ),
-            None => eprintln!(
-                "DevDev: no github.com credential (set GH_TOKEN or run `gh auth login`)"
-            ),
-        }
-        Arc::new(store)
-    };
+    let credentials = Arc::new(CredentialStore::snapshot(default_providers(&ghe_hosts)).await);
 
     let mcp_provider = Arc::new(
         DaemonToolProvider::new(Arc::clone(&tasks), Arc::clone(&fs))
@@ -336,18 +346,30 @@ pub async fn run_up(args: UpArgs) -> Result<()> {
         Some(mcp_endpoint),
     ));
     let router = Arc::new(SessionRouter::new(backend));
-    let github = select_github_adapter(args.github.as_deref(), &credentials);
-    // Multi-host registry. Today we only seed the github.com slot
-    // from the default adapter; preferences-driven population (one
-    // entry per `[[repo]]` block) lands as a follow-up.
-    let host_registry = {
-        use devdev_daemon::host_registry::RepoHostRegistry;
-        use devdev_integrations::host::RepoHostId;
-        Arc::new(RepoHostRegistry::single(
-            RepoHostId::github_com(),
-            Arc::clone(&github),
-        ))
-    };
+    // One adapter per credentialed host; no default fallback.
+    let mock_github = github_backend_is_mock(args.github.as_deref());
+    let host_registry = Arc::new(build_host_registry(mock_github, &ghe_hosts, &credentials));
+    let served = std::iter::once(RepoHostId::github_com())
+        .chain(ghe_hosts.iter().cloned())
+        .chain(std::iter::once(RepoHostId::azure_devops()));
+    for host_id in served {
+        if let Some(c) = credentials.get(&host_id) {
+            eprintln!(
+                "DevDev: {} credential captured (source: {:?}); devdev_ask will release on approval",
+                host_id.host,
+                c.source()
+            );
+        }
+        if host_registry.for_host(&host_id).is_none() {
+            eprintln!(
+                "DevDev: no credential for {}; {}",
+                host_id.host,
+                missing_credential_hint(&host_id)
+            );
+        } else if mock_github && host_id.kind == RepoHostKind::GitHub {
+            eprintln!("DevDev: {} served by the mock adapter", host_id.host);
+        }
+    }
     let event_bus = EventBus::new();
 
     let ledger_path = data_dir.join("ledger.ndjson");
@@ -366,7 +388,6 @@ pub async fn run_up(args: UpArgs) -> Result<()> {
     let ctx = Arc::new(DispatchContext::new(
         router,
         tasks,
-        github,
         host_registry,
         approval_gate,
         approval_handle,
@@ -744,4 +765,75 @@ pub fn run_preferences_edit(args: PreferencesEditArgs) -> Result<()> {
         return Err(anyhow!("{editor} exited with {}", status));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_ghe_hosts_normalises_and_dedupes() {
+        let hosts = parse_ghe_hosts(&strings(&[
+            " GHE.Acme.io ",
+            "ghe.acme.io",
+            "code.acme.internal",
+        ]))
+        .unwrap();
+        assert_eq!(
+            hosts,
+            vec![
+                RepoHostId::ghe("ghe.acme.io"),
+                RepoHostId::ghe("code.acme.internal")
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ghe_hosts_rejects_urls_and_non_ghe_hosts() {
+        for bad in [
+            "",
+            "https://ghe.acme.io",
+            "ghe.acme.io/org",
+            "ghe.acme.io:8443",
+            "github.com",
+            "dev.azure.com",
+            "contoso.visualstudio.com",
+        ] {
+            assert!(
+                parse_ghe_hosts(&strings(&[bad])).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_has_only_credentialed_hosts_in_live_mode() {
+        let ghe = RepoHostId::ghe("ghe.acme.io");
+        let creds = CredentialStore::with_entry(RepoHostId::github_com(), "ghp_test");
+        let r = build_host_registry(false, std::slice::from_ref(&ghe), &creds);
+        assert!(r.for_host(&RepoHostId::github_com()).is_some());
+        assert!(
+            r.for_host(&ghe).is_none(),
+            "uncredentialed GHE host registered"
+        );
+        assert!(r.for_host(&RepoHostId::azure_devops()).is_none());
+    }
+
+    #[test]
+    fn mock_mode_mocks_github_family_but_not_ado() {
+        let ghe = RepoHostId::ghe("ghe.acme.io");
+        let r = build_host_registry(true, std::slice::from_ref(&ghe), &CredentialStore::empty());
+        assert_eq!(r.len(), 2);
+        assert!(r.for_host(&RepoHostId::github_com()).is_some());
+        assert_eq!(r.for_host(&ghe).expect("ghe").host_id(), &ghe);
+        assert!(r.for_host(&RepoHostId::azure_devops()).is_none());
+
+        let with_ado = CredentialStore::with_entry(RepoHostId::azure_devops(), "pat");
+        let r = build_host_registry(true, &[], &with_ado);
+        assert!(r.for_host(&RepoHostId::azure_devops()).is_some());
+    }
 }
