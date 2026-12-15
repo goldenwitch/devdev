@@ -6,6 +6,11 @@
 //! current diff plus any caller-supplied preference-file paths. On
 //! `PrClosed` the task completes.
 //!
+//! Hosts whose adapter can't produce a unified diff (Azure DevOps
+//! returns [`RepoHostError::Unsupported`] from `get_pr_diff`) still
+//! get a prompt: it carries the PR metadata plus the head/base SHAs
+//! and asks the agent to fetch the diff itself.
+//!
 //! There is no longer any `post_review`/`ApprovalGate` plumbing here.
 //! Posting is the agent's job — it runs `gh` itself, gated by the
 //! `devdev_ask` MCP tool which carries approval and a short-lived
@@ -15,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use devdev_integrations::RepoHostAdapter;
+use devdev_integrations::{PullRequest, RepoHostAdapter, RepoHostError};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::agent::AgentRunner;
@@ -93,19 +98,35 @@ impl MonitorPrTask {
         }
     }
 
-    fn build_prompt(&self, kind: &str, pr_title: &str, pr_body: &str, diff: &str) -> String {
+    /// Build the agent prompt. `diff` is `None` when the host's
+    /// adapter can't produce a unified diff; the prompt then names
+    /// the refs and SHAs so the agent can compute it on its own.
+    fn build_prompt(&self, kind: &str, pr: &PullRequest, diff: Option<&str>) -> String {
         let mut prompt = format!(
             "PR {} was {} (head_sha={}).\n\
              Title: {}\n\
-             Description: {}\n\n\
-             Diff:\n```\n{}\n```\n\n",
+             Description: {}\n\n",
             self.pr_ref,
             kind,
             self.last_sha.as_deref().unwrap_or("?"),
-            pr_title,
-            pr_body,
-            diff,
+            pr.title,
+            pr.body.as_deref().unwrap_or(""),
         );
+
+        match diff {
+            Some(diff) => prompt.push_str(&format!("Diff:\n```\n{diff}\n```\n\n")),
+            None => prompt.push_str(&format!(
+                "Diff: not available from the {host} API. The PR merges \
+                 `{head_ref}` ({head_sha}) into `{base_ref}` ({base_sha}); \
+                 fetch the diff yourself if you need it, e.g. \
+                 `git diff {base_sha}...{head_sha}` in a clone of the repository.\n\n",
+                host = self.pr_ref.host_id.host,
+                head_ref = pr.head_ref,
+                head_sha = pr.head_sha,
+                base_ref = pr.base_ref,
+                base_sha = pr.base_sha,
+            )),
+        }
 
         if !self.preference_paths.is_empty() {
             prompt.push_str("Preference files (read on demand):\n");
@@ -174,13 +195,19 @@ impl MonitorPrTask {
             ))]);
         }
 
-        let diff = self
-            .github
-            .get_pr_diff(o, r, n)
-            .await
-            .map_err(|e| TaskError::PollFailed(format!("get_pr_diff: {e}")))?;
+        // A host that can't serve a unified diff (Azure DevOps) must
+        // not block the review: prompt without the diff instead.
+        // Any other failure is still a failed poll.
+        let diff = match self.github.get_pr_diff(o, r, n).await {
+            Ok(diff) => Some(diff),
+            Err(RepoHostError::Unsupported(reason)) => {
+                tracing::debug!(pr = %self.pr_ref, %reason, "diff unsupported; prompting without it");
+                None
+            }
+            Err(e) => return Err(TaskError::PollFailed(format!("get_pr_diff: {e}"))),
+        };
 
-        let prompt = self.build_prompt(kind, &pr.title, pr.body.as_deref().unwrap_or(""), &diff);
+        let prompt = self.build_prompt(kind, &pr, diff.as_deref());
         let reply = self
             .runner
             .run_prompt(prompt)
