@@ -4,9 +4,10 @@
 //!
 //! * Shorthand: `owner/repo#123` (assumed `github.com`).
 //! * GitHub.com: `https://github.com/owner/repo/pull/123`
-//! * GitHub Enterprise: `https://<ghe-host>/owner/repo/pull/123`
-//!   (any host classified as GitHub by [`RepoHostId::classify_host`]
-//!   that isn't `github.com`).
+//! * GitHub Enterprise: `https://<ghe-host>/owner/repo/pull/123`,
+//!   where `<ghe-host>` is a registered GitHub host passed to
+//!   [`PrRef::parse_with_hosts`] or a `*.ghe.com` host (see
+//!   [`RepoHostId::resolve_browse_host`]).
 //! * Azure DevOps Services:
 //!   `https://dev.azure.com/{org}/{project}/_git/{repo}/pullrequest/{id}`
 //! * Legacy Azure DevOps:
@@ -36,13 +37,22 @@ pub struct PrRef {
 }
 
 impl PrRef {
-    /// Parse a PR reference. See the module rustdoc for accepted
-    /// syntaxes.
+    /// Parse a PR reference against the well-known hosts only. See
+    /// the module rustdoc for accepted syntaxes.
     pub fn parse(input: &str) -> Result<Self, TaskError> {
+        Self::parse_with_hosts(input, [])
+    }
+
+    /// Parse a PR reference, resolving URL hosts against `registered`
+    /// first (explicit registration wins over hostname patterns).
+    pub fn parse_with_hosts<'a>(
+        input: &str,
+        registered: impl IntoIterator<Item = &'a RepoHostId>,
+    ) -> Result<Self, TaskError> {
         let input = input.trim();
 
         if input.starts_with("https://") || input.starts_with("http://") {
-            return Self::parse_url(input);
+            return Self::parse_url(input, registered);
         }
 
         Self::parse_shorthand(input)
@@ -82,7 +92,10 @@ impl PrRef {
         })
     }
 
-    fn parse_url(input: &str) -> Result<Self, TaskError> {
+    fn parse_url<'a>(
+        input: &str,
+        registered: impl IntoIterator<Item = &'a RepoHostId>,
+    ) -> Result<Self, TaskError> {
         let after_scheme = input
             .strip_prefix("https://")
             .or_else(|| input.strip_prefix("http://"))
@@ -97,7 +110,7 @@ impl PrRef {
             }
         };
 
-        let host_id = RepoHostId::from_browse_host(host).ok_or_else(|| {
+        let host_id = RepoHostId::resolve_browse_host(host, registered).ok_or_else(|| {
             TaskError::PollFailed(format!("unsupported PR URL host: {host} (in {input})"))
         })?;
 
@@ -274,21 +287,31 @@ mod tests {
     // ── GHE ─────────────────────────────────────────────────────
 
     #[test]
-    fn ghe_url_resolves_to_ghe_host_id() {
-        let r = PrRef::parse("https://ghe.example.com/team/proj/pull/7").unwrap();
-        assert_eq!(r.host_id, RepoHostId::ghe("ghe.example.com"));
-        assert_eq!(r.host_id.api_base, "https://ghe.example.com/api/v3");
+    fn registered_ghe_url_resolves_to_registered_host_id() {
+        let corp = RepoHostId::ghe("code.acme.internal");
+        let r = PrRef::parse_with_hosts("https://code.acme.internal/team/proj/pull/7", [&corp])
+            .unwrap();
+        assert_eq!(r.host_id, corp);
+        assert_eq!(r.host_id.api_base, "https://code.acme.internal/api/v3");
         assert_eq!(r.owner, "team");
         assert_eq!(r.repo, "proj");
         assert_eq!(r.number, 7);
     }
 
     #[test]
-    fn ghe_url_with_github_prefix_classifies_as_github() {
-        // `github.acme.io` heuristic — see `RepoHostId::classify_host`.
-        let r = PrRef::parse("https://github.acme.io/o/r/pull/1").unwrap();
+    fn unregistered_custom_ghe_url_is_rejected() {
+        assert!(PrRef::parse("https://code.acme.internal/o/r/pull/1").is_err());
+        // Prefix look-alikes are no longer guessed to be GitHub.
+        assert!(PrRef::parse("https://ghe.attacker.com/o/r/pull/1").is_err());
+        assert!(PrRef::parse("https://github.acme.io/o/r/pull/1").is_err());
+    }
+
+    #[test]
+    fn ghe_com_url_classifies_without_registration() {
+        let r = PrRef::parse("https://acme.ghe.com/o/r/pull/3").unwrap();
+        assert_eq!(r.host_id, RepoHostId::ghe_com("acme.ghe.com"));
         assert_eq!(r.host_id.kind, RepoHostKind::GitHub);
-        assert_eq!(r.host_id.host, "github.acme.io");
+        assert_eq!(r.number, 3);
     }
 
     // ── Azure DevOps ───────────────────────────────────────────
@@ -342,7 +365,7 @@ mod tests {
 
     #[test]
     fn display_omits_host_for_log_stability() {
-        let r = PrRef::parse("https://ghe.example.com/o/r/pull/1").unwrap();
+        let r = PrRef::parse("https://acme.ghe.com/o/r/pull/1").unwrap();
         assert_eq!(format!("{r}"), "o/r#1");
     }
 }

@@ -341,7 +341,7 @@ async fn s08_multi_host_registry_routes_by_host() {
             serde_json::json!({
                 "owner": "platform",
                 "repo": "api",
-                "host": "ghe.acme.io",
+                "host": "acme.ghe.com",
             }),
         )
         .await
@@ -371,7 +371,7 @@ async fn s08_multi_host_registry_routes_by_host() {
             serde_json::json!({
                 "owner": "platform",
                 "repo": "api",
-                "host": "ghe.acme.io",
+                "host": "acme.ghe.com",
             }),
         )
         .await
@@ -428,7 +428,7 @@ async fn s08_multi_host_registry_routes_by_host() {
             serde_json::json!({
                 "owner": "platform",
                 "repo": "api",
-                "host": "ghe.acme.io",
+                "host": "acme.ghe.com",
             }),
         )
         .await

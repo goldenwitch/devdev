@@ -10,8 +10,10 @@ The code paths are real:
   `https://api.github.com` and `https://<host>/api/v3`.
 - `PrRef::parse` recognises GHE-shaped URLs and threads the right
   `RepoHostId` through to the dispatch maps and event bus.
-- `RepoHostRegistry::for_url` classifies arbitrary GHE hosts via
-  the `ghe.*` heuristic + explicit registration.
+- `RepoHostRegistry::for_url` resolves explicitly registered hosts
+  first, so a GHE install on any domain works once registered;
+  `*.ghe.com` (data residency) is the only GHE hostname pattern
+  recognised without registration.
 - `CredentialStore` keys on `RepoHostId`, so per-GHE-host tokens
   (`GHE_TOKEN_<host>` env vars) drop in cleanly.
 
@@ -50,7 +52,7 @@ gap, and lean on adapter unit tests + URL-parsing tests +
 
 | Coverage | Where |
 |---|---|
-| URL classification (`ghe.*` heuristic, `from_browse_host` round-trip) | `crates/devdev-integrations/src/host.rs` (8 unit tests) |
+| URL classification (registered hosts first, `*.ghe.com` pattern, `from_browse_host` round-trip) | `crates/devdev-integrations/src/host.rs` (8 unit tests) |
 | `PrRef::parse` accepts GHE URLs and produces the right `RepoHostId` | `crates/devdev-tasks/src/pr_ref.rs` (16 unit tests) |
 | `GitHubAdapter::ghe(host, token)` constructor sets `api_base` correctly | `crates/devdev-integrations/src/github.rs` (acceptance) |
 | `RepoHostRegistry::for_url` routes GHE URLs to the right adapter | `crates/devdev-daemon/src/host_registry.rs` (8 unit tests) |

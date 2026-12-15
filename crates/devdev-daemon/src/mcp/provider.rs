@@ -131,8 +131,13 @@ impl McpToolProvider for DaemonToolProvider {
                     // clients keep working. Unknown hosts surface as
                     // a hard rejection \u2014 silently swapping in the
                     // wrong token would be a security footgun.
+                    // Hosts with a stored credential are the explicitly
+                    // configured ones and win over hostname patterns.
                     let host_id = match req.host.as_deref() {
-                        Some(h) => match RepoHostId::from_browse_host(h) {
+                        Some(h) => match RepoHostId::resolve_browse_host(
+                            h,
+                            credentials.iter().map(|(id, _)| id),
+                        ) {
                             Some(id) => id,
                             None => {
                                 return Ok(AskResponse::Rejected {
@@ -467,6 +472,49 @@ mod tests {
                 assert_eq!(token.as_deref(), Some("ghe_secret"));
             }
             other => panic!("expected approved, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_resolves_credentialed_custom_ghe_host_only() {
+        // A GHE install on its own domain is known because it has a
+        // credential; a `ghe.`-prefixed look-alike is not.
+        let (gate, _handle) = approval_channel(ApprovalPolicy::AutoApprove, Duration::from_secs(1));
+        let store = Arc::new(CredentialStore::with_entries([
+            crate::credentials::Credential::new(
+                RepoHostId::github_com(),
+                "ghp_main",
+                crate::credentials::TokenSource::Injected,
+            ),
+            crate::credentials::Credential::new(
+                RepoHostId::ghe("code.acme.internal"),
+                "corp_secret",
+                crate::credentials::TokenSource::Injected,
+            ),
+        ]));
+        let provider = DaemonToolProvider::new(
+            Arc::new(Mutex::new(TaskRegistry::new())),
+            Arc::new(Mutex::new(devdev_workspace::Fs::new())),
+        )
+        .with_ask(Arc::new(Mutex::new(gate)), store);
+        let ask = |host: &str| AskRequest {
+            kind: AskKind::PostComment,
+            summary: "comment".into(),
+            payload: serde_json::json!({}),
+            host: Some(host.into()),
+        };
+
+        match provider.ask(ask("code.acme.internal")).await.unwrap() {
+            AskResponse::Approved { token, .. } => {
+                assert_eq!(token.as_deref(), Some("corp_secret"));
+            }
+            other => panic!("expected approved, got {other:?}"),
+        }
+        match provider.ask(ask("ghe.attacker.com")).await.unwrap() {
+            AskResponse::Rejected { reason } => {
+                assert!(reason.contains("unknown ask host"), "reason was {reason}");
+            }
+            other => panic!("expected rejected, got {other:?}"),
         }
     }
 

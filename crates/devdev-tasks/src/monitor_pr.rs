@@ -40,6 +40,7 @@ pub struct MonitorPrTask {
 }
 
 impl MonitorPrTask {
+    /// Parse `pr_ref_str` with [`PrRef::parse`] and build the task.
     pub fn new(
         id: String,
         pr_ref_str: &str,
@@ -48,7 +49,19 @@ impl MonitorPrTask {
         bus: &EventBus,
     ) -> Result<Self, TaskError> {
         let pr_ref = PrRef::parse(pr_ref_str)?;
-        Ok(Self {
+        Ok(Self::from_pr_ref(id, pr_ref, github, runner, bus))
+    }
+
+    /// Build the task from an already-resolved [`PrRef`], keeping its
+    /// `host_id` as-is (no round-trip through a string).
+    pub fn from_pr_ref(
+        id: String,
+        pr_ref: PrRef,
+        github: Arc<dyn RepoHostAdapter>,
+        runner: Arc<dyn AgentRunner>,
+        bus: &EventBus,
+    ) -> Self {
+        Self {
             id,
             pr_ref,
             status: TaskStatus::Created,
@@ -59,7 +72,7 @@ impl MonitorPrTask {
             runner,
             rx: bus.subscribe(),
             preference_paths: Vec::new(),
-        })
+        }
     }
 
     pub fn with_interval(mut self, d: Duration) -> Self {
