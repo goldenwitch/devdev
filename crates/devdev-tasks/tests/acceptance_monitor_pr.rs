@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use devdev_integrations::{MockAdapter, PrState, PrStatus, PullRequest};
+use devdev_integrations::{
+    Comment, MockAdapter, PrState, PrStatus, PullRequest, RepoHostAdapter, RepoHostError,
+    RepoHostId, Review,
+};
 use devdev_tasks::agent::AgentRunner;
 use devdev_tasks::events::{DaemonEvent, EventBus};
 use devdev_tasks::monitor_pr::MonitorPrTask;
@@ -263,4 +266,157 @@ async fn serialize_includes_pr_state() {
     assert_eq!(data["owner"], "org");
     assert_eq!(data["repo"], "repo");
     assert_eq!(data["number"], 247);
+}
+
+// ── Hosts without a unified-diff endpoint (Azure DevOps) ────────
+
+/// Delegates to a [`MockAdapter`] but answers `get_pr_diff` with a
+/// fixed error, the way `AzureDevOpsAdapter` answers `Unsupported`.
+struct DiffErrorAdapter {
+    inner: MockAdapter,
+    diff_error: fn() -> RepoHostError,
+}
+
+#[async_trait]
+impl RepoHostAdapter for DiffErrorAdapter {
+    fn host_id(&self) -> &RepoHostId {
+        self.inner.host_id()
+    }
+    async fn get_pr(&self, o: &str, r: &str, n: u64) -> Result<PullRequest, RepoHostError> {
+        self.inner.get_pr(o, r, n).await
+    }
+    async fn get_pr_diff(&self, _o: &str, _r: &str, _n: u64) -> Result<String, RepoHostError> {
+        Err((self.diff_error)())
+    }
+    async fn list_pr_comments(
+        &self,
+        o: &str,
+        r: &str,
+        n: u64,
+    ) -> Result<Vec<Comment>, RepoHostError> {
+        self.inner.list_pr_comments(o, r, n).await
+    }
+    async fn post_review(
+        &self,
+        o: &str,
+        r: &str,
+        n: u64,
+        review: Review,
+    ) -> Result<(), RepoHostError> {
+        self.inner.post_review(o, r, n, review).await
+    }
+    async fn post_comment(
+        &self,
+        o: &str,
+        r: &str,
+        n: u64,
+        body: &str,
+    ) -> Result<(), RepoHostError> {
+        self.inner.post_comment(o, r, n, body).await
+    }
+    async fn get_pr_status(&self, o: &str, r: &str, n: u64) -> Result<PrStatus, RepoHostError> {
+        self.inner.get_pr_status(o, r, n).await
+    }
+    async fn get_pr_head_sha(&self, o: &str, r: &str, n: u64) -> Result<String, RepoHostError> {
+        self.inner.get_pr_head_sha(o, r, n).await
+    }
+    async fn list_open_prs(&self, o: &str, r: &str) -> Result<Vec<PullRequest>, RepoHostError> {
+        self.inner.list_open_prs(o, r).await
+    }
+}
+
+const ADO_PR_URL: &str = "https://dev.azure.com/contoso/widgets/_git/api/pullrequest/247";
+
+fn ado_adapter(diff_error: fn() -> RepoHostError) -> Arc<dyn RepoHostAdapter> {
+    let inner = MockAdapter::with_host(RepoHostId::azure_devops()).with_pr(
+        "contoso/widgets",
+        "api",
+        mock_pr(247, "abc123"),
+    );
+    Arc::new(DiffErrorAdapter { inner, diff_error })
+}
+
+fn ado_opened() -> DaemonEvent {
+    DaemonEvent::PrOpened {
+        host_id: RepoHostId::azure_devops(),
+        owner: "contoso/widgets".into(),
+        repo: "api".into(),
+        number: 247,
+        head_sha: "abc123".into(),
+    }
+}
+
+#[tokio::test]
+async fn unsupported_diff_still_prompts_agent_without_diff() {
+    let adapter = ado_adapter(|| RepoHostError::Unsupported("no unified diff".into()));
+    let bus = EventBus::new();
+    let runner = Arc::new(FakeRunner::default());
+    let runner_dyn: Arc<dyn AgentRunner> = runner.clone();
+    let mut task = MonitorPrTask::new("t-1".into(), ADO_PR_URL, adapter, runner_dyn, &bus).unwrap();
+
+    bus.publish(ado_opened());
+
+    let msgs = task
+        .poll()
+        .await
+        .expect("unsupported diff must not fail the poll");
+    assert_eq!(msgs.len(), 1, "expected one agent reply, got {msgs:?}");
+    assert_eq!(task.status(), &TaskStatus::Idle);
+
+    let seen = runner.seen.lock().await;
+    assert_eq!(seen.len(), 1, "agent should be prompted exactly once");
+    let prompt = &seen[0];
+    assert!(
+        prompt.contains("Fix config validation"),
+        "title missing: {prompt}"
+    );
+    assert!(
+        prompt.contains("not available"),
+        "missing-diff note absent: {prompt}"
+    );
+    assert!(
+        prompt.contains("git diff base000...abc123"),
+        "prompt should tell the agent how to get the diff: {prompt}"
+    );
+    assert!(!prompt.contains("```"), "no diff block expected: {prompt}");
+}
+
+#[tokio::test]
+async fn other_diff_errors_still_fail_the_poll() {
+    let adapter = ado_adapter(|| RepoHostError::Unauthorized);
+    let bus = EventBus::new();
+    let runner = Arc::new(FakeRunner::default());
+    let runner_dyn: Arc<dyn AgentRunner> = runner.clone();
+    let mut task = MonitorPrTask::new("t-1".into(), ADO_PR_URL, adapter, runner_dyn, &bus).unwrap();
+
+    bus.publish(ado_opened());
+
+    let err = task.poll().await.expect_err("auth failure must surface");
+    assert!(err.to_string().contains("get_pr_diff"), "got: {err}");
+    assert!(
+        runner.seen.lock().await.is_empty(),
+        "agent must not be prompted"
+    );
+}
+
+#[tokio::test]
+async fn supported_diff_is_inlined_in_prompt() {
+    let gh: Arc<dyn RepoHostAdapter> = Arc::new(mock_github("abc123"));
+    let bus = EventBus::new();
+    let runner = Arc::new(FakeRunner::default());
+    let runner_dyn: Arc<dyn AgentRunner> = runner.clone();
+    let mut task = MonitorPrTask::new("t-1".into(), "org/repo#247", gh, runner_dyn, &bus).unwrap();
+
+    bus.publish(DaemonEvent::PrOpened {
+        host_id: RepoHostId::github_com(),
+        owner: "org".into(),
+        repo: "repo".into(),
+        number: 247,
+        head_sha: "abc123".into(),
+    });
+
+    task.poll().await.unwrap();
+    let seen = runner.seen.lock().await;
+    assert!(seen[0].contains("Diff:\n```\ndiff --git a/src/config.rs"));
+    assert!(!seen[0].contains("not available"));
 }
